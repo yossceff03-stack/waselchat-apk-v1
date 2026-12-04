@@ -40,7 +40,6 @@ const config: ExpoConfig = {
     "expo-asset",
     "expo-router",
     "expo-secure-store",
-    "expo-crypto",
     [
       "expo-splash-screen",
       {
