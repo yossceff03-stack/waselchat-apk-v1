@@ -2,7 +2,7 @@ import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
 import { getEffectiveConnection } from "./server-config";
 
-const TOKEN_KEY = "wasel:auth-token";
+const TOKEN_KEY = "wasel_auth_token";
 
 export async function getAuthToken(): Promise<string | null> {
   if (Platform.OS === "web") return window.localStorage.getItem(TOKEN_KEY);
