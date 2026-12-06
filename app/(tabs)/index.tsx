@@ -2,7 +2,6 @@ import { Ionicons } from "@expo/vector-icons";
 import { router, useFocusEffect } from "expo-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  ActivityIndicator,
   FlatList,
   Modal,
   Pressable,
@@ -20,54 +19,100 @@ import { apiRequest } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
 import { decryptMessage } from "@/lib/crypto/e2ee";
 import { getSocket } from "@/lib/socket";
+import { getCachedChats, saveCachedChats, type CachedChatRow } from "@/lib/storage/local-db";
+import { ensureMediaDirs } from "@/lib/storage/media-files";
+import { flushOutbox } from "@/lib/sync";
 
 export default function HomeScreen() {
   const { user, keyPair } = useAuth();
-  const [chats, setChats] = useState<ChatSummary[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [cachedRows, setCachedRows] = useState<CachedChatRow[]>([]);
+  const [offline, setOffline] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [newChatOpen, setNewChatOpen] = useState(false);
   const [userSearch, setUserSearch] = useState("");
   const [foundUsers, setFoundUsers] = useState<ChatMember[]>([]);
-  const [searchingUsers, setSearchingUsers] = useState(false);
 
-  const fetchChats = useCallback(async () => {
-    try {
-      const res = await apiRequest<{ chats: ChatSummary[] }>("/api/chats");
-      setChats(res.chats);
-    } catch {
-      // الاحتفاظ بالحالة الحالية
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
+  const loadFromCache = useCallback(async () => {
+    await ensureMediaDirs();
+    const rows = await getCachedChats();
+    if (rows.length > 0) setCachedRows(rows);
   }, []);
 
-  useFocusEffect(useCallback(() => { void fetchChats(); }, [fetchChats]));
+  const syncWithServer = useCallback(async () => {
+    try {
+      await flushOutbox(keyPair);
+      const res = await apiRequest<{ chats: ChatSummary[] }>("/api/chats");
+      setOffline(false);
+
+      const mapped: CachedChatRow[] = res.chats.map((chat) => {
+        const peer = chat.members.find((m) => m.id !== user?.id) ?? chat.members[0];
+        const preview =
+          chat.lastMessage && user
+            ? decryptMessage(chat.lastMessage, user.id, keyPair)
+            : "ابدأ المحادثة المشفرة الآن";
+        return {
+          id: chat.id,
+          peerId: peer?.id ?? 0,
+          peerUsername: peer?.username ?? "",
+          peerName: peer?.displayName || peer?.username || "محادثة",
+          peerPublicKey: peer?.publicKey ?? "",
+          peerAvatarColor: peer?.avatarColor || waselColors.mint,
+          peerOnline: peer?.online ? 1 : 0,
+          lastPreview: preview,
+          updatedAt: String(chat.updatedAt),
+        };
+      });
+
+      await saveCachedChats(mapped);
+      const fresh = await getCachedChats();
+      setCachedRows(fresh.length > 0 ? fresh : mapped);
+    } catch {
+      setOffline(true);
+    } finally {
+      setRefreshing(false);
+    }
+  }, [keyPair, user]);
+
+  useFocusEffect(
+    useCallback(() => {
+      void loadFromCache().then(() => syncWithServer());
+    }, [loadFromCache, syncWithServer]),
+  );
 
   useEffect(() => {
     const sock = getSocket();
     if (!sock) return;
-    const onRefresh = () => void fetchChats();
-    sock.on("message:new", onRefresh);
-    sock.on("presence:update", onRefresh);
-    return () => {
-      sock.off("message:new", onRefresh);
-      sock.off("presence:update", onRefresh);
+    const onNewMsg = (msg: { conversationId: number; senderId: number }) => {
+      if (msg.senderId !== user?.id) {
+        void apiRequest(`/api/chats/${msg.conversationId}/receipt`, {
+          method: "POST",
+          body: JSON.stringify({ type: "delivered" }),
+        }).catch(() => {});
+      }
+      void syncWithServer();
     };
-  }, [fetchChats]);
+    const onPresence = () => void syncWithServer();
+    const onConnect = () => void syncWithServer();
+
+    sock.on("message:new", onNewMsg);
+    sock.on("presence:update", onPresence);
+    sock.on("connect", onConnect);
+    return () => {
+      sock.off("message:new", onNewMsg);
+      sock.off("presence:update", onPresence);
+      sock.off("connect", onConnect);
+    };
+  }, [syncWithServer, user?.id]);
 
   useEffect(() => {
     if (!newChatOpen) return;
     let active = true;
-    setSearchingUsers(true);
     const timer = setTimeout(() => {
       void apiRequest<{ users: ChatMember[] }>(`/api/users/search?q=${encodeURIComponent(userSearch.trim())}`)
         .then((res) => { if (active) setFoundUsers(res.users); })
-        .catch(() => { if (active) setFoundUsers([]); })
-        .finally(() => { if (active) setSearchingUsers(false); });
+        .catch(() => { if (active) setFoundUsers([]); });
     }, 250);
     return () => { active = false; clearTimeout(timer); };
   }, [newChatOpen, userSearch]);
@@ -80,33 +125,14 @@ export default function HomeScreen() {
       });
       setNewChatOpen(false);
       router.push({ pathname: "/chat/[id]", params: { id: String(res.conversationId) } });
-    } catch {
-      // تجاهل
-    }
+    } catch { /* ignore */ }
   };
 
-  const formattedChats = useMemo(() => {
-    return chats
-      .map((chat) => {
-        const peer = chat.members.find((m) => m.id !== user?.id) ?? chat.members[0];
-        const preview = chat.lastMessage && user
-          ? decryptMessage(chat.lastMessage, user.id, keyPair)
-          : "ابدأ المحادثة المشفرة الآن";
-        return {
-          ...chat,
-          peerName: peer?.displayName || peer?.username || "محادثة",
-          initials: (peer?.displayName || peer?.username || "و").slice(0, 1),
-          avatarColor: peer?.avatarColor || waselColors.mint,
-          online: Boolean(peer?.online),
-          preview,
-        };
-      })
-      .filter((item) => {
-        const q = query.trim().toLowerCase();
-        if (!q) return true;
-        return `${item.peerName} ${item.preview}`.toLowerCase().includes(q);
-      });
-  }, [chats, keyPair, query, user]);
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return cachedRows;
+    return cachedRows.filter((c) => `${c.peerName} ${c.lastPreview}`.toLowerCase().includes(q));
+  }, [cachedRows, query]);
 
   return (
     <ScreenContainer safeAreaClassName="bg-canvas" containerClassName="bg-canvas">
@@ -119,7 +145,7 @@ export default function HomeScreen() {
             </View>
             <View>
               <Text style={styles.brandName}>Wasel</Text>
-              <Text style={styles.brandMeta}>مشفّر طرفياً</Text>
+              <Text style={styles.brandMeta}>{offline ? "وضع عدم الاتصال (كاش محلي)" : "متصل · مشفّر طرفياً"}</Text>
             </View>
           </View>
           <View style={styles.headerActions}>
@@ -147,47 +173,38 @@ export default function HomeScreen() {
           </View>
         ) : null}
 
-        <View style={styles.sectionHeading}>
-          <Text style={styles.sectionTitle}>المحادثات</Text>
-          <Text style={styles.sectionCount}>{formattedChats.length} محادثة</Text>
-        </View>
-
-        {loading ? (
-          <ActivityIndicator style={{ marginTop: 40 }} color={waselColors.mintDeep} />
-        ) : (
-          <FlatList
-            data={formattedChats}
-            keyExtractor={(item) => String(item.id)}
-            showsVerticalScrollIndicator={false}
-            contentContainerStyle={styles.listContent}
-            refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); void fetchChats(); }} />}
-            renderItem={({ item }) => (
-              <Pressable
-                onPress={() => router.push({ pathname: "/chat/[id]", params: { id: String(item.id) } })}
-                style={({ pressed }) => [styles.chatRow, pressed && styles.pressed]}
-              >
-                <Avatar initials={item.initials} color={item.avatarColor} size={54} online={item.online} />
-                <View style={styles.chatCopy}>
-                  <View style={styles.chatTopLine}>
-                    <Text style={styles.chatName} numberOfLines={1}>{item.peerName}</Text>
-                    <Text style={styles.chatTime}>
-                      {new Date(item.updatedAt).toLocaleTimeString("ar", { hour: "2-digit", minute: "2-digit" })}
-                    </Text>
-                  </View>
-                  <Text style={styles.chatPreview} numberOfLines={1}>{item.preview}</Text>
+        <FlatList
+          data={filtered}
+          keyExtractor={(item) => String(item.id)}
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={styles.listContent}
+          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); void syncWithServer(); }} />}
+          renderItem={({ item }) => (
+            <Pressable
+              onPress={() => router.push({ pathname: "/chat/[id]", params: { id: String(item.id) } })}
+              style={({ pressed }) => [styles.chatRow, pressed && styles.pressed]}
+            >
+              <Avatar initials={item.peerName.slice(0, 1)} color={item.peerAvatarColor} size={54} online={item.peerOnline === 1 && !offline} />
+              <View style={styles.chatCopy}>
+                <View style={styles.chatTopLine}>
+                  <Text style={styles.chatName} numberOfLines={1}>{item.peerName}</Text>
+                  <Text style={styles.chatTime}>
+                    {new Date(item.updatedAt).toLocaleTimeString("ar", { hour: "2-digit", minute: "2-digit" })}
+                  </Text>
                 </View>
-                <Ionicons name="chevron-back" size={17} color={waselColors.line} />
-              </Pressable>
-            )}
-            ListEmptyComponent={
-              <View style={styles.emptyState}>
-                <View style={styles.emptyIcon}><Ionicons name="chatbubbles-outline" size={26} color={waselColors.mintDeep} /></View>
-                <Text style={styles.emptyTitle}>لا توجد محادثات بعد</Text>
-                <Text style={styles.emptyBody}>اضغط على زر المحادثة الجديدة بالأعلى للبحث عن اسم مستخدم والبدء.</Text>
+                <Text style={styles.chatPreview} numberOfLines={1}>{item.lastPreview}</Text>
               </View>
-            }
-          />
-        )}
+              <Ionicons name="chevron-back" size={17} color={waselColors.line} />
+            </Pressable>
+          )}
+          ListEmptyComponent={
+            <View style={styles.emptyState}>
+              <View style={styles.emptyIcon}><Ionicons name="chatbubbles-outline" size={26} color={waselColors.mintDeep} /></View>
+              <Text style={styles.emptyTitle}>لا توجد محادثات بعد</Text>
+              <Text style={styles.emptyBody}>اضغط على زر المحادثة الجديدة بالأعلى للبحث عن اسم مستخدم والبدء.</Text>
+            </View>
+          }
+        />
       </View>
 
       <Modal visible={newChatOpen} transparent animationType="slide" onRequestClose={() => setNewChatOpen(false)}>
@@ -211,26 +228,22 @@ export default function HomeScreen() {
               style={styles.modalInput}
               textAlign="right"
             />
-            {searchingUsers ? (
-              <ActivityIndicator style={{ marginVertical: 20 }} color={waselColors.mintDeep} />
-            ) : (
-              <FlatList
-                data={foundUsers}
-                keyExtractor={(item) => String(item.id)}
-                style={{ maxHeight: 320 }}
-                renderItem={({ item }) => (
-                  <Pressable style={styles.contactRow} onPress={() => void startDirectChat(item)}>
-                    <Avatar initials={item.displayName.slice(0, 1)} color={item.avatarColor} size={46} online={item.online} />
-                    <View style={styles.contactCopy}>
-                      <Text style={styles.contactName}>{item.displayName}</Text>
-                      <Text style={styles.contactMeta}>@{item.username}</Text>
-                    </View>
-                    <Ionicons name="chevron-back" size={18} color={waselColors.muted} />
-                  </Pressable>
-                )}
-                ListEmptyComponent={<Text style={styles.noUsers}>لا يوجد مستخدمون مطابقون</Text>}
-              />
-            )}
+            <FlatList
+              data={foundUsers}
+              keyExtractor={(item) => String(item.id)}
+              style={{ maxHeight: 320 }}
+              renderItem={({ item }) => (
+                <Pressable style={styles.contactRow} onPress={() => void startDirectChat(item)}>
+                  <Avatar initials={item.displayName.slice(0, 1)} color={item.avatarColor} size={46} online={item.online} />
+                  <View style={styles.contactCopy}>
+                    <Text style={styles.contactName}>{item.displayName}</Text>
+                    <Text style={styles.contactMeta}>@{item.username}</Text>
+                  </View>
+                  <Ionicons name="chevron-back" size={18} color={waselColors.muted} />
+                </Pressable>
+              )}
+              ListEmptyComponent={<Text style={styles.noUsers}>لا يوجد مستخدمون مطابقون</Text>}
+            />
           </Pressable>
         </Pressable>
       </Modal>
@@ -252,9 +265,6 @@ const styles = StyleSheet.create({
   primaryIcon: { backgroundColor: waselColors.mint, borderColor: waselColors.mint },
   searchBox: { minHeight: 48, borderRadius: 16, borderWidth: 1, borderColor: waselColors.line, backgroundColor: waselColors.panel, flexDirection: "row", alignItems: "center", gap: 9, paddingHorizontal: 14, marginBottom: 14 },
   searchInput: { flex: 1, color: waselColors.ink, fontSize: 14, paddingVertical: 10 },
-  sectionHeading: { flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", marginBottom: 8 },
-  sectionTitle: { color: waselColors.ink, fontSize: 19, fontWeight: "800" },
-  sectionCount: { color: waselColors.muted, fontSize: 12 },
   listContent: { paddingBottom: 24 },
   chatRow: { flexDirection: "row", alignItems: "center", paddingVertical: 13, borderBottomWidth: 1, borderBottomColor: waselColors.line, gap: 11 },
   pressed: { opacity: 0.66 },

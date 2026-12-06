@@ -4,7 +4,7 @@ import type { ExpoConfig } from "expo/config";
 const config: ExpoConfig = {
   name: "Wasel Chat",
   slug: "waselchat",
-  version: "1.0.1",
+  version: "1.1.0",
   orientation: "portrait",
   icon: "./assets/images/icon.png",
   scheme: "waselchat",
@@ -28,8 +28,8 @@ const config: ExpoConfig = {
     },
     predictiveBackGestureEnabled: false,
     package: "com.waselchat.app",
-    versionCode: 2,
-    permissions: ["POST_NOTIFICATIONS", "INTERNET"],
+    versionCode: 3,
+    permissions: ["POST_NOTIFICATIONS", "INTERNET", "RECORD_AUDIO"],
   },
   web: {
     bundler: "metro",
@@ -40,6 +40,15 @@ const config: ExpoConfig = {
     "expo-asset",
     "expo-router",
     "expo-secure-store",
+    "expo-sqlite",
+    "expo-image-picker",
+    [
+      "expo-audio",
+      {
+        microphonePermission: "السماح لتطبيق Wasel Chat بالوصول للميكروفون لتسجيل الرسائل الصوتية.",
+        recordAudioAndroid: true,
+      },
+    ],
     [
       "expo-splash-screen",
       {

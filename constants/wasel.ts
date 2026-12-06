@@ -12,6 +12,9 @@ export const waselColors = {
   lavender: "#C7B8FF",
 };
 
+export type MessageKind = "text" | "image" | "audio" | "file";
+export type DeliveryStatus = "pending" | "sent" | "delivered" | "read" | "failed";
+
 export type ChatMember = {
   id: number;
   username: string;
@@ -28,12 +31,17 @@ export type EncryptedKeyEnvelope = {
 
 export type EncryptedMessage = {
   id: number;
+  clientMsgId?: string | null;
   conversationId: number;
   senderId: number;
+  msgType?: MessageKind;
+  mediaId?: string | null;
   ciphertext: string;
   nonce: string;
   senderPublicKey: string;
   encryptedKeys: Record<string, EncryptedKeyEnvelope>;
+  deliveredAt?: string | null;
+  readAt?: string | null;
   createdAt: string;
 };
 
@@ -44,4 +52,16 @@ export type ChatSummary = {
   updatedAt: string;
   members: ChatMember[];
   lastMessage: EncryptedMessage | null;
+};
+
+export type DecryptedPayload = {
+  type: MessageKind;
+  text: string;
+  mediaId?: string;
+  fileName?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  durationMs?: number;
+  fileKey?: string;
+  fileNonce?: string;
 };
