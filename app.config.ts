@@ -4,7 +4,7 @@ import type { ExpoConfig } from "expo/config";
 const config: ExpoConfig = {
   name: "Wasel Chat",
   slug: "waselchat",
-  version: "1.1.0",
+  version: "1.2.0",
   orientation: "portrait",
   icon: "./assets/images/icon.png",
   scheme: "waselchat",
@@ -28,7 +28,7 @@ const config: ExpoConfig = {
     },
     predictiveBackGestureEnabled: false,
     package: "com.waselchat.app",
-    versionCode: 3,
+    versionCode: 4,
     permissions: ["POST_NOTIFICATIONS", "INTERNET", "RECORD_AUDIO"],
   },
   web: {
@@ -42,6 +42,7 @@ const config: ExpoConfig = {
     "expo-secure-store",
     "expo-sqlite",
     "expo-image-picker",
+    "expo-video",
     [
       "expo-audio",
       {

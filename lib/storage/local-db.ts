@@ -29,6 +29,8 @@ export type CachedMessageRow = {
   fileKey: string | null;
   fileNonce: string | null;
   localUri: string | null;
+  replyToId: number | null;
+  replyToText: string | null;
   status: DeliveryStatus;
   createdAt: string;
 };
@@ -43,6 +45,8 @@ export type OutboxItem = {
   mimeType: string | null;
   sizeBytes: number | null;
   durationMs: number | null;
+  replyToId: number | null;
+  replyToText: string | null;
   membersJson: string;
   createdAt: string;
 };
@@ -86,6 +90,8 @@ export async function initLocalDb(): Promise<void> {
       file_key TEXT,
       file_nonce TEXT,
       local_uri TEXT,
+      reply_to_id INTEGER,
+      reply_to_text TEXT,
       status TEXT NOT NULL DEFAULT 'sent',
       created_at TEXT NOT NULL
     );
@@ -100,11 +106,28 @@ export async function initLocalDb(): Promise<void> {
       mime_type TEXT,
       size_bytes INTEGER,
       duration_ms INTEGER,
+      reply_to_id INTEGER,
+      reply_to_text TEXT,
       members_json TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
   `);
+  for (const sql of [
+    "ALTER TABLE cached_messages ADD COLUMN reply_to_id INTEGER;",
+    "ALTER TABLE cached_messages ADD COLUMN reply_to_text TEXT;",
+    "ALTER TABLE outbox_queue ADD COLUMN reply_to_id INTEGER;",
+    "ALTER TABLE outbox_queue ADD COLUMN reply_to_text TEXT;",
+  ]) {
+    try { await conn.execAsync(sql); } catch { /* column exists */ }
+  }
   initialized = true;
+}
+
+export async function clearAllOfflineData(): Promise<void> {
+  const conn = getDb();
+  if (!conn) return;
+  await initLocalDb();
+  await conn.execAsync("DELETE FROM cached_chats; DELETE FROM cached_messages; DELETE FROM outbox_queue;");
 }
 
 export async function saveCachedChats(chats: CachedChatRow[]): Promise<void> {
@@ -146,8 +169,8 @@ export async function upsertCachedMessage(m: CachedMessageRow): Promise<void> {
     `INSERT INTO cached_messages (
        local_id, server_id, conversation_id, sender_id, msg_type, plaintext,
        media_id, file_name, mime_type, size_bytes, duration_ms, file_key, file_nonce,
-       local_uri, status, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       local_uri, reply_to_id, reply_to_text, status, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(local_id) DO UPDATE SET
        server_id = COALESCE(excluded.server_id, cached_messages.server_id),
        media_id = COALESCE(excluded.media_id, cached_messages.media_id),
@@ -156,9 +179,23 @@ export async function upsertCachedMessage(m: CachedMessageRow): Promise<void> {
     [
       m.localId, m.serverId, m.conversationId, m.senderId, m.msgType, m.plaintext,
       m.mediaId, m.fileName, m.mimeType, m.sizeBytes, m.durationMs, m.fileKey, m.fileNonce,
-      m.localUri, m.status, m.createdAt,
+      m.localUri, m.replyToId, m.replyToText, m.status, m.createdAt,
     ],
   );
+}
+
+export async function deleteCachedMessage(localId: string): Promise<void> {
+  const conn = getDb();
+  if (!conn) return;
+  await initLocalDb();
+  await conn.runAsync("DELETE FROM cached_messages WHERE local_id = ?", [localId]);
+}
+
+export async function deleteCachedMessageByServerId(serverId: number): Promise<void> {
+  const conn = getDb();
+  if (!conn) return;
+  await initLocalDb();
+  await conn.runAsync("DELETE FROM cached_messages WHERE server_id = ?", [serverId]);
 }
 
 export async function updateMessageLocalUri(localId: string, localUri: string): Promise<void> {
@@ -168,10 +205,7 @@ export async function updateMessageLocalUri(localId: string, localUri: string): 
   await conn.runAsync("UPDATE cached_messages SET local_uri = ? WHERE local_id = ?", [localUri, localId]);
 }
 
-export async function updateMessagesReceiptByServerIds(
-  serverIds: number[],
-  status: "delivered" | "read",
-): Promise<void> {
+export async function updateMessagesReceiptByServerIds(serverIds: number[], status: "delivered" | "read"): Promise<void> {
   const conn = getDb();
   if (!conn || serverIds.length === 0) return;
   await initLocalDb();
@@ -191,7 +225,8 @@ export async function getCachedMessages(convId: number): Promise<CachedMessageRo
             sender_id as senderId, msg_type as msgType, plaintext, media_id as mediaId,
             file_name as fileName, mime_type as mimeType, size_bytes as sizeBytes,
             duration_ms as durationMs, file_key as fileKey, file_nonce as fileNonce,
-            local_uri as localUri, status, created_at as createdAt
+            local_uri as localUri, reply_to_id as replyToId, reply_to_text as replyToText,
+            status, created_at as createdAt
      FROM cached_messages WHERE conversation_id = ? ORDER BY created_at ASC`,
     [convId],
   );
@@ -203,12 +238,12 @@ export async function enqueueOutbox(item: OutboxItem): Promise<void> {
   await initLocalDb();
   await conn.runAsync(
     `INSERT OR REPLACE INTO outbox_queue
-     (local_id, conversation_id, msg_type, plaintext, local_uri, file_name, mime_type, size_bytes, duration_ms, members_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     (local_id, conversation_id, msg_type, plaintext, local_uri, file_name, mime_type, size_bytes, duration_ms, reply_to_id, reply_to_text, members_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       item.localId, item.conversationId, item.msgType, item.plaintext,
       item.localUri, item.fileName, item.mimeType, item.sizeBytes, item.durationMs,
-      item.membersJson, item.createdAt,
+      item.replyToId, item.replyToText, item.membersJson, item.createdAt,
     ],
   );
 }
@@ -220,8 +255,8 @@ export async function getOutboxItems(): Promise<OutboxItem[]> {
   return conn.getAllAsync<OutboxItem>(
     `SELECT local_id as localId, conversation_id as conversationId, msg_type as msgType,
             plaintext, local_uri as localUri, file_name as fileName, mime_type as mimeType,
-            size_bytes as sizeBytes, duration_ms as durationMs, members_json as membersJson,
-            created_at as createdAt
+            size_bytes as sizeBytes, duration_ms as durationMs, reply_to_id as replyToId,
+            reply_to_text as replyToText, members_json as membersJson, created_at as createdAt
      FROM outbox_queue ORDER BY created_at ASC`,
   );
 }

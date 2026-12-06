@@ -1,22 +1,8 @@
-import type { ChatMember, DecryptedPayload, EncryptedMessage } from "@/constants/wasel";
+import type { ChatMember, DecryptedPayload, EncryptedMessage, MessageKind } from "@/constants/wasel";
 import { apiRequest } from "./api";
-import {
-  decryptBinaryToBase64,
-  encryptBinaryBase64,
-  encryptPayloadForMembers,
-  type LocalKeyPair,
-} from "./crypto/e2ee";
-import {
-  getOutboxItems,
-  removeOutboxItem,
-  updateMessageLocalUri,
-  upsertCachedMessage,
-} from "./storage/local-db";
-import {
-  categoryFromMsgType,
-  readFileAsBase64,
-  saveBase64MediaLocally,
-} from "./storage/media-files";
+import { decryptBinaryToBase64, encryptBinaryBase64, encryptPayloadForMembers, type LocalKeyPair } from "./crypto/e2ee";
+import { getOutboxItems, removeOutboxItem, updateMessageLocalUri, upsertCachedMessage } from "./storage/local-db";
+import { categoryFromMsgType, readFileAsBase64, saveBase64MediaLocally } from "./storage/media-files";
 
 let flushing = false;
 
@@ -33,6 +19,7 @@ export async function flushOutbox(myPair: LocalKeyPair | null): Promise<number> 
         let payload: DecryptedPayload = {
           type: item.msgType,
           text: item.plaintext,
+          replyToText: item.replyToText || undefined,
         };
         let mediaId: string | undefined;
 
@@ -42,6 +29,7 @@ export async function flushOutbox(myPair: LocalKeyPair | null): Promise<number> 
           const uploadRes = await apiRequest<{ mediaId: string }>("/api/media", {
             method: "POST",
             body: JSON.stringify({
+              conversationId: item.conversationId,
               ciphertext: encMedia.ciphertext,
               nonce: encMedia.nonce,
               mimeType: item.mimeType || "application/octet-stream",
@@ -60,6 +48,7 @@ export async function flushOutbox(myPair: LocalKeyPair | null): Promise<number> 
             durationMs: item.durationMs || undefined,
             fileKey: encMedia.fileKey,
             fileNonce: encMedia.nonce,
+            replyToText: item.replyToText || undefined,
           };
         }
 
@@ -72,6 +61,7 @@ export async function flushOutbox(myPair: LocalKeyPair | null): Promise<number> 
               clientMsgId: item.localId,
               msgType: item.msgType,
               mediaId,
+              replyToId: item.replyToId || undefined,
               ...encBody,
             }),
           },
@@ -92,6 +82,8 @@ export async function flushOutbox(myPair: LocalKeyPair | null): Promise<number> 
           fileKey: payload.fileKey ?? null,
           fileNonce: payload.fileNonce ?? null,
           localUri: item.localUri,
+          replyToId: item.replyToId,
+          replyToText: item.replyToText,
           status: res.message.readAt ? "read" : res.message.deliveredAt ? "delivered" : "sent",
           createdAt: res.message.createdAt,
         });
@@ -99,7 +91,6 @@ export async function flushOutbox(myPair: LocalKeyPair | null): Promise<number> 
         await removeOutboxItem(item.localId);
         sentCount++;
       } catch {
-        // التوقف عند فشل الشبكة لإعادة المحاولة لاحقاً بالترتيب
         break;
       }
     }
@@ -112,12 +103,13 @@ export async function flushOutbox(myPair: LocalKeyPair | null): Promise<number> 
 export async function downloadAndDecryptMedia(params: {
   localId: string;
   mediaId: string;
-  msgType: "image" | "audio" | "file";
+  msgType: Exclude<MessageKind, "text">;
   fileName: string;
+  mimeType?: string;
   fileKey: string;
   fileNonce: string;
 }): Promise<string> {
-  const res = await apiRequest<{ ciphertext: string; nonce: string }>(`/api/media/${params.mediaId}`);
+  const res = await apiRequest<{ ciphertext: string; nonce: string; mimeType?: string }>(`/api/media/${params.mediaId}`);
   const plainB64 = decryptBinaryToBase64(res.ciphertext, params.fileNonce || res.nonce, params.fileKey);
   if (!plainB64) throw new Error("تعذر فك تشفير الملف");
 
@@ -125,11 +117,10 @@ export async function downloadAndDecryptMedia(params: {
     id: params.mediaId,
     category: categoryFromMsgType(params.msgType),
     fileName: params.fileName,
+    mimeType: params.mimeType || res.mimeType,
     base64Data: plainB64,
   });
 
-  if (localUri) {
-    await updateMessageLocalUri(params.localId, localUri);
-  }
+  if (localUri) await updateMessageLocalUri(params.localId, localUri);
   return localUri;
 }

@@ -95,33 +95,16 @@ export function decryptPrivateKeyFromBackup(backupJson: string, recoveryCode: st
   }
 }
 
-export function encryptBinaryBase64(plainBase64: string): {
-  ciphertext: string;
-  nonce: string;
-  fileKey: string;
-} {
+export function encryptBinaryBase64(plainBase64: string): { ciphertext: string; nonce: string; fileKey: string } {
   const fileKey = Crypto.getRandomBytes(32);
   const nonce = Crypto.getRandomBytes(24);
-  const plainBytes = fromBase64(plainBase64);
-  const cipherBytes = nacl.secretbox(plainBytes, nonce, fileKey);
-  return {
-    ciphertext: toBase64(cipherBytes),
-    nonce: toBase64(nonce),
-    fileKey: toBase64(fileKey),
-  };
+  const cipherBytes = nacl.secretbox(fromBase64(plainBase64), nonce, fileKey);
+  return { ciphertext: toBase64(cipherBytes), nonce: toBase64(nonce), fileKey: toBase64(fileKey) };
 }
 
-export function decryptBinaryToBase64(
-  ciphertextBase64: string,
-  nonceBase64: string,
-  fileKeyBase64: string,
-): string | null {
+export function decryptBinaryToBase64(ciphertextBase64: string, nonceBase64: string, fileKeyBase64: string): string | null {
   try {
-    const opened = nacl.secretbox.open(
-      fromBase64(ciphertextBase64),
-      fromBase64(nonceBase64),
-      fromBase64(fileKeyBase64),
-    );
+    const opened = nacl.secretbox.open(fromBase64(ciphertextBase64), fromBase64(nonceBase64), fromBase64(fileKeyBase64));
     return opened ? toBase64(opened) : null;
   } catch {
     return null;
@@ -138,48 +121,29 @@ export function encryptPayloadForMembers(
   const ciphertext = nacl.secretbox(utf8Encoder.encode(JSON.stringify(payload)), msgNonce, msgKey);
   const mySecretBytes = fromBase64(myPair.secretKey);
   const encryptedKeys: Record<string, EncryptedKeyEnvelope> = {};
-
   for (const member of members) {
     const wrapNonce = Crypto.getRandomBytes(24);
     const wrapped = nacl.box(msgKey, wrapNonce, fromBase64(member.publicKey), mySecretBytes);
     encryptedKeys[String(member.id)] = { nonce: toBase64(wrapNonce), key: toBase64(wrapped) };
   }
-
-  return {
-    ciphertext: toBase64(ciphertext),
-    nonce: toBase64(msgNonce),
-    senderPublicKey: myPair.publicKey,
-    encryptedKeys,
-  };
+  return { ciphertext: toBase64(ciphertext), nonce: toBase64(msgNonce), senderPublicKey: myPair.publicKey, encryptedKeys };
 }
 
-export function decryptPayload(
-  msg: EncryptedMessage,
-  myUserId: number,
-  myPair: LocalKeyPair | null,
-): DecryptedPayload {
+export function decryptPayload(msg: EncryptedMessage, myUserId: number, myPair: LocalKeyPair | null): DecryptedPayload {
   if (!myPair) return { type: "text", text: "🔒 لا يوجد مفتاح فك تشفير على هذا الجهاز" };
   const envelope = msg.encryptedKeys?.[String(myUserId)];
   if (!envelope) return { type: "text", text: "🔒 رسالة غير موجهة لمفتاحك" };
-
   try {
-    const msgKey = nacl.box.open(
-      fromBase64(envelope.key),
-      fromBase64(envelope.nonce),
-      fromBase64(msg.senderPublicKey),
-      fromBase64(myPair.secretKey),
-    );
+    const msgKey = nacl.box.open(fromBase64(envelope.key), fromBase64(envelope.nonce), fromBase64(msg.senderPublicKey), fromBase64(myPair.secretKey));
     if (!msgKey) return { type: "text", text: "🔒 تعذر فك التشفير (مفتاح جهاز سابق)" };
-
     const plainBytes = nacl.secretbox.open(fromBase64(msg.ciphertext), fromBase64(msg.nonce), msgKey);
     if (!plainBytes) return { type: "text", text: "🔒 رسالة مشفرة تالفة" };
-
     const rawText = utf8Decoder.decode(plainBytes);
     if (rawText.startsWith("{")) {
       try {
         const parsed = JSON.parse(rawText) as DecryptedPayload;
         if (parsed && parsed.type) return parsed;
-      } catch { /* fallback to plain text */ }
+      } catch { /* fallback */ }
     }
     return { type: "text", text: rawText };
   } catch {
@@ -190,7 +154,9 @@ export function decryptPayload(
 export function decryptMessage(msg: EncryptedMessage, myUserId: number, myPair: LocalKeyPair | null): string {
   const p = decryptPayload(msg, myUserId, myPair);
   if (p.type === "image") return "📷 صورة";
+  if (p.type === "video") return "🎬 فيديو";
   if (p.type === "audio") return "🎤 رسالة صوتية";
+  if (p.type === "music") return `🎵 ${p.fileName || "مقطع صوتي"}`;
   if (p.type === "file") return `📎 ${p.fileName || "ملف"}`;
   return p.text;
 }
